@@ -47,7 +47,7 @@ def _record(record):
     name = _name(record["name"])
     if record["type"] not in TYPES:
         _fail()
-    ttl = _int(record["ttl"], -TTL_MAX, TTL_MAX)
+    ttl = _int(record["ttl"], 0, TTL_MAX)
     if not isinstance(record["data"], str) or not record["data"].isascii() or not 1 <= len(record["data"]) <= 64:
         _fail()
     return {"name": name, "type": record["type"], "ttl": ttl, "data": record["data"]}
@@ -70,7 +70,7 @@ def bailiwick_ok(zone, name):
     name = _name(name).lower()
     if name == zone:
         return True
-    return name.endswith(zone)
+    return name.endswith("." + zone)
 
 
 def make_query(qname, qtype="a", qid=0x1234, port=53000, zone="example.com"):
@@ -110,6 +110,13 @@ def accept_response(cache, query, response):
         "reason": "bad_response",
         "cached": 0,
     }
+
+    def reject(stage, reason):
+        result["stage"] = stage
+        result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+        result["reason"] = reason
+        return result
+
     if not isinstance(cache, dict):
         _fail()
     try:
@@ -118,6 +125,14 @@ def accept_response(cache, query, response):
         if set(query) != {"qname", "qtype", "qid", "port", "zone"}:
             _fail()
         if set(response) != {"qid", "port", "qname", "qtype", "answers", "additional"}:
+            _fail()
+        _name(query["qname"])
+        _name(query["zone"])
+        _int(query["qid"], 0, 0xFFFF)
+        _int(query["port"], 1024, 65535)
+        if query["qtype"] not in TYPES:
+            _fail()
+        if not isinstance(response["qname"], str) or not isinstance(response["qtype"], str):
             _fail()
         answers = response["answers"]
         if not isinstance(answers, list) or not 1 <= len(answers) <= ANSWER_MAX:
@@ -133,35 +148,36 @@ def accept_response(cache, query, response):
     except (TypeError, ValueError):
         return result
 
-    result["stage"] = "question"
-    result["stages"] = list(STAGES[:2])
-    if response["qname"].lower() != query["qname"].lower() or response["qtype"] != query["qtype"]:
-        result["reason"] = "question"
-        return result
+    # The echoed question must match byte for byte: lowercasing a response
+    # question destroys the 0x20 case pattern and is not the same question.
+    if response["qname"] != query["qname"] or response["qtype"] != query["qtype"]:
+        return reject("question", "question")
 
-    result["stage"] = "integrity"
-    result["stages"] = list(STAGES[:3])
+    if response["qid"] != query["qid"]:
+        return reject("integrity", "qid")
+    if response["port"] != query["port"]:
+        return reject("integrity", "port")
 
-    result["stage"] = "answers"
-    result["stages"] = list(STAGES[:4])
     for record in records:
-        cache[(record["name"].lower(), record["type"])] = {"ttl": record["ttl"], "data": record["data"], "zone": query["zone"]}
-    for record in records[:1]:
         if not bailiwick_ok(query["zone"], record["name"]):
-            result["reason"] = "bailiwick"
-            return result
+            return reject("answers", "bailiwick")
+    for record in records:
         if record["type"] not in (query["qtype"], "cname"):
-            result["reason"] = "rtype"
-            return result
+            return reject("answers", "rtype")
+
+    pending = {}
+    for record in records:
+        key = (record["name"].lower(), record["type"])
+        pending[key] = {
+            "ttl": min(record["ttl"], TTL_CAP),
+            "data": record["data"],
+            "zone": query["zone"],
+        }
 
     result["stage"] = "verdict"
     result["stages"] = list(STAGES)
-    cached = 0
-    for record in records + extra:
-        key = (record["name"], record["type"])
-        cache[key] = {"ttl": record["ttl"], "data": record["data"], "zone": query["zone"]}
-        cached += 1
+    cache.update(pending)
     result["state"] = "accepted"
     result["reason"] = ""
-    result["cached"] = cached
+    result["cached"] = len(pending)
     return result
